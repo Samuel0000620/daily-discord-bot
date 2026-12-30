@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """
-每日 09:00 晨間綜合簡報 Discord Webhook 推播程式（含 AI 自動統整摘要）
+每日 09:00 晨間綜合簡報 Discord Webhook 推播程式（含 AI 自動統整與重要消息置頂）
 
 功能：
 1. 新北市板橋區、台北市當日天氣預報與穿搭建議（Open-Meteo，免 API Key）
 2. 昨日美股四大指數（道瓊 / 標普 500 / 那斯達克 / 費半）、台股加權指數與台積電（Yahoo Finance），以及美台股重點新聞（Google News RSS，附可點擊連結）
-3. 過去 48 小時 AI 模型最新消息（GPT、Claude、Gemini、Qwen、DeepSeek）；搜不到時明確報備「未搜尋到相關資料」
-4. 若有設定 GEMINI_API_KEY（Google AI Studio 免費申請），會自動用 Gemini 把美台股新聞與五大 AI 模型英文新聞統整成繁體中文重點摘要（保留原始來源連結）
+3. 過去 48 小時 AI 模型最新消息（GPT、Claude、Gemini、Qwen、DeepSeek）；
+   若有「Token／額度免費重置」或「訂閱制度／價格異動」，會自動置頂在最上方，再列出其他新消息；
+   搜不到時明確報備「未搜尋到相關資料」。
+4. 若有設定 GEMINI_API_KEY（Google AI Studio 免費申請），會自動用 Gemini 統整成繁體中文重點摘要（保留原始來源連結）
 5. 自動依 Discord 字數上限分段發送至指定 Webhook
 
 使用環境變數：
@@ -80,13 +82,25 @@ TW_INDICES = [
     ("台積電 (2330)", "2330.TW"),
 ]
 
+AI_SEARCH_SUFFIX = (
+    '(new OR update OR release OR launch OR reset OR quota OR token OR '
+    'subscription OR pricing OR plan OR tier OR limit OR free OR '
+    '新功能 OR 重置 OR 額度 OR 訂閱 OR 方案 OR 價格 OR 降價 OR 漲價 OR 免費)'
+)
+
 AI_MODELS = [
-    ("GPT（OpenAI）", '(OpenAI OR ChatGPT OR Codex OR "GPT-") (new OR update OR release OR launch OR reset OR quota OR token OR 新功能 OR 重置 OR 額度)'),
-    ("Claude（Anthropic）", '(Anthropic OR Claude OR "Claude Code") (new OR update OR release OR launch OR reset OR quota OR token OR 新功能 OR 重置 OR 額度)'),
-    ("Gemini（Google）", '(Google Gemini OR Antigravity Gemini) (new OR update OR release OR launch OR reset OR quota OR token OR 新功能 OR 重置 OR 額度)'),
-    ("Qwen（阿里雲通義千問）", '(Qwen OR 通義千問 OR 千問) (new OR update OR release OR launch OR reset OR quota OR token OR 新功能 OR 重置 OR 額度)'),
-    ("DeepSeek", 'DeepSeek (new OR update OR release OR launch OR reset OR quota OR token OR 新功能 OR 重置 OR 額度)'),
+    ("GPT（OpenAI）", f'(OpenAI OR ChatGPT OR Codex OR "GPT-") {AI_SEARCH_SUFFIX}'),
+    ("Claude（Anthropic）", f'(Anthropic OR Claude OR "Claude Code") {AI_SEARCH_SUFFIX}'),
+    ("Gemini（Google）", f'(Google Gemini OR Antigravity Gemini) {AI_SEARCH_SUFFIX}'),
+    ("Qwen（阿里雲通義千問）", f'(Qwen OR 通義千問 OR 千問) {AI_SEARCH_SUFFIX}'),
+    ("DeepSeek", f'DeepSeek {AI_SEARCH_SUFFIX}'),
 ]
+
+PIN_KEYWORDS_RE = re.compile(
+    r"(reset|quota|token|subscri|pricing|price|billing|plan\b|tier\b|rate\s*limit|usage\s*limit|"
+    r"free\s*tier|credit|double\s*usage|重置|額度|訂閱|方案|定價|價格|漲價|降價|免費|限額|計費)",
+    re.IGNORECASE,
+)
 
 
 def http_get(url: str, params: Optional[dict] = None) -> requests.Response:
@@ -275,7 +289,7 @@ def summarize_with_gemini(
 ) -> Optional[Tuple[str, str]]:
     """
     呼叫 Google Gemini API，將新聞標題與連結統整成精簡的繁體中文重點摘要。
-    回傳 (stock_summary_md, ai_summary_md)；若呼叫失敗則回傳 None 改用原始列表。
+    若有 Token 免費重置或訂閱制度更改的消息，置頂於 AI 段落最上方。
     """
     model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
     endpoint = (
@@ -302,8 +316,9 @@ def summarize_with_gemini(
 1. 不要只照抄標題，要真正用 1～2 句把「發生什麼事、對市場/使用者的影響」講清楚。
 2. 英文標題請直接翻譯統整成自然的繁體中文。
 3. **每一則提到的新聞後面務必附上 Markdown 可點擊來源連結**，格式如 `[來源名稱](完整原始連結)`，**不可修改或編造網址**。
-4. AI 模型部分如果某模型標示「（無資料）」，必須明確寫「未搜尋到相關資料（近期無新消息）」。
-5. 請嚴格使用分隔標記 `===AI===` 將「美台股新聞統整」和「AI 模型新消息統整」隔開，不要加多餘開場白或結語。
+4. **AI 置頂規則（非常重要）**：只要有任何一則新聞提到「Token／額度免費重置、加倍優惠」或「訂閱制度、方案等級、收費價格更改」，請務必先抽出放在 `**📌 置頂快訊（Token 免費重置／訂閱制度異動）**` 下方；如果全部新聞都沒有這類消息，請寫「- 今日無 Token 免費重置或訂閱制度異動」。
+5. 置頂快訊之後，再列出五大模型各自的其他新消息；若某模型標示「（無資料）」，必須明確寫「未搜尋到相關資料（近期無新消息）」。
+6. 請嚴格使用分隔標記 `===AI===` 將「美台股新聞統整」和「AI 模型新消息統整」隔開，不要加多餘開場白或結語。
 
 【美股重點新聞】
 {pack_news(us_news)}
@@ -321,6 +336,10 @@ def summarize_with_gemini(
 **台股大新聞統整：**
 - **主題關鍵字**：精簡統整說明 [來源](原始連結)
 ===AI===
+**📌 置頂快訊（Token 免費重置／訂閱制度異動）：**
+- **模型名稱**：精簡說明 [來源](原始連結)（若無則寫「今日無 Token 免費重置或訂閱制度異動」）
+
+**其他模型動態：**
 - **GPT（OpenAI）**：精簡統整說明 [來源](原始連結)（若無資料則寫未搜尋到相關資料）
 - **Claude（Anthropic）**：...
 - **Gemini（Google）**：...
@@ -349,6 +368,11 @@ def summarize_with_gemini(
     except Exception as exc:
         print(f"警告：Gemini 統整失敗，將改用原始連結列表（{exc}）", file=sys.stderr)
         return None
+
+
+def is_pinned_ai_news(item: dict) -> bool:
+    haystack = f"{item.get('title', '')} {item.get('desc', '')}"
+    return bool(PIN_KEYWORDS_RE.search(haystack))
 
 
 def build_briefing_sections() -> List[str]:
@@ -381,7 +405,7 @@ def build_briefing_sections() -> List[str]:
     # 3. 抓取五大 AI 模型新聞
     ai_hits: Dict[str, List[dict]] = {}
     for display_name, query in AI_MODELS:
-        ai_hits[display_name] = fetch_google_news(query, max_items=3, hours_back=48, lang="en")
+        ai_hits[display_name] = fetch_google_news(query, max_items=4, hours_back=48, lang="en")
 
     # 嘗試使用 Gemini API 統整成繁體中文重點摘要
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -429,13 +453,34 @@ def build_briefing_sections() -> List[str]:
         else:
             stock_lines.append("- 未搜尋到近期台股重大新聞")
 
+        # 備援模式也自動將 Token 免費重置／訂閱制度更改置頂
+        pinned_items: List[Tuple[str, dict]] = []
+        regular_hits: Dict[str, List[dict]] = {}
         for display_name, hits in ai_hits.items():
+            regular_hits[display_name] = []
+            for h in hits:
+                if is_pinned_ai_news(h):
+                    pinned_items.append((display_name, h))
+                else:
+                    regular_hits[display_name].append(h)
+
+        ai_lines.append("**📌 置頂快訊（Token 免費重置／訂閱制度異動）：**")
+        if pinned_items:
+            for model_name, h in pinned_items:
+                src = f"（{h['source']}）" if h["source"] else ""
+                ai_lines.append(f"- **{model_name}**：[{h['title']}]({h['link']}){src}")
+        else:
+            ai_lines.append("- 今日無 Token 免費重置或訂閱制度異動")
+
+        ai_lines.append("")
+        ai_lines.append("**其他模型動態：**")
+        for display_name, hits in regular_hits.items():
             if hits:
                 ai_lines.append(f"**{display_name}：**")
                 for h in hits:
                     src = f"（{h['source']}）" if h["source"] else ""
                     ai_lines.append(f"- [{h['title']}]({h['link']}){src}")
-            else:
+            elif not any(m == display_name for m, _ in pinned_items):
                 ai_lines.append(f"- **{display_name}**：未搜尋到相關資料（近期無新消息）")
         if not api_key:
             ai_lines.append("\n> 💡 提示：目前未設定 `GEMINI_API_KEY`，因此只顯示新聞標題與連結；在 GitHub Secrets 加入免費的 `GEMINI_API_KEY` 即可自動產生繁中重點統整。")
