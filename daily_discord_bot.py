@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-每日 09:00 晨間綜合簡報 Discord Webhook 推播程式
+每日 09:00 晨間綜合簡報 Discord Webhook 推播程式（含 AI 自動統整摘要）
 
 功能：
 1. 新北市板橋區、台北市當日天氣預報與穿搭建議（Open-Meteo，免 API Key）
 2. 昨日美股四大指數（道瓊 / 標普 500 / 那斯達克 / 費半）、台股加權指數與台積電（Yahoo Finance），以及美台股重點新聞（Google News RSS，附可點擊連結）
 3. 過去 48 小時 AI 模型最新消息（GPT、Claude、Gemini、Qwen、DeepSeek）；搜不到時明確報備「未搜尋到相關資料」
-4. 自動依 Discord 字數上限分段發送至指定 Webhook
+4. 若有設定 GEMINI_API_KEY（Google AI Studio 免費申請），會自動用 Gemini 把美台股新聞與五大 AI 模型英文新聞統整成繁體中文重點摘要（保留原始來源連結）
+5. 自動依 Discord 字數上限分段發送至指定 Webhook
 
-使用方式：
-  export DISCORD_WEBHOOK_URL="https://discord.com/api/webhooks/..."
-  python daily_discord_bot.py
+使用環境變數：
+  DISCORD_WEBHOOK_URL  (必填) Discord 頻道 Webhook 網址
+  GEMINI_API_KEY       (選填，強烈建議) Google AI Studio 免費 API Key，用來產生繁中重點統整
+  GEMINI_MODEL         (選填) 預設為 gemini-2.5-flash
 """
 
 from __future__ import annotations
@@ -31,7 +33,7 @@ TZ_TAIPEI = timezone(timedelta(hours=8))
 USER_AGENT = (
     "Mozilla/5.0 (compatible; DailyBriefingBot/1.0; +https://github.com/)"
 )
-TIMEOUT = 15
+TIMEOUT = 20
 
 LOCATIONS = [
     ("新北市板橋區", 25.0119, 121.4638),
@@ -96,6 +98,7 @@ def http_get(url: str, params: Optional[dict] = None) -> requests.Response:
 
 def clean_text(text: str) -> str:
     text = html.unescape(text or "")
+    text = re.sub(r"<[^>]+>", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -167,20 +170,28 @@ def build_clothing_advice(weathers: List[dict]) -> str:
 
 def fetch_yahoo_quote(label: str, symbol: str) -> Optional[dict]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{quote_plus(symbol)}"
-    params = {"range": "5d", "interval": "1d"}
+    params = {"range": "10d", "interval": "1d"}
     try:
         data = http_get(url, params=params).json()
         result = data["chart"]["result"][0]
-        closes = [c for c in result["indicators"]["quote"][0]["close"] if c is not None]
         meta = result["meta"]
-        price = meta.get("regularMarketPrice") or (closes[-1] if closes else None)
+        raw_closes = result["indicators"]["quote"][0]["close"]
+        closes = [float(c) for c in raw_closes if c is not None]
+        if not closes:
+            return None
+
+        price = float(meta.get("regularMarketPrice") or closes[-1])
+
+        # 修正浮點數微幅誤差導致 prev_close 誤取 closes[-1] 而算出 0.00% 的問題
         if len(closes) >= 2:
-            prev_close = closes[-2]
-            if price is not None and abs(price - closes[-1]) > 1e-6:
+            if abs(price - closes[-1]) / max(abs(price), 1.0) < 0.0005:
+                prev_close = closes[-2]
+            else:
                 prev_close = closes[-1]
         else:
-            prev_close = meta.get("chartPreviousClose") or meta.get("previousClose")
-        if price is None or not prev_close:
+            prev_close = float(meta.get("previousClose") or meta.get("chartPreviousClose") or 0)
+
+        if not prev_close:
             return None
         diff = price - prev_close
         pct = (diff / prev_close) * 100
@@ -196,7 +207,9 @@ def fetch_yahoo_quote(label: str, symbol: str) -> Optional[dict]:
         return None
 
 
-def fetch_google_news(query: str, max_items: int = 3, hours_back: int = 48, lang: str = "zh-TW") -> List[dict]:
+def fetch_google_news(
+    query: str, max_items: int = 4, hours_back: int = 48, lang: str = "zh-TW"
+) -> List[dict]:
     if lang == "zh-TW":
         hl, gl, ceid = "zh-TW", "TW", "TW:zh-Hant"
     else:
@@ -213,6 +226,7 @@ def fetch_google_news(query: str, max_items: int = 3, hours_back: int = 48, lang
         for item in root.findall(".//item"):
             title = clean_text(item.findtext("title", ""))
             link = clean_text(item.findtext("link", ""))
+            desc = clean_text(item.findtext("description", ""))
             pub_raw = clean_text(item.findtext("pubDate", ""))
             if not title or not link:
                 continue
@@ -231,6 +245,7 @@ def fetch_google_news(query: str, max_items: int = 3, hours_back: int = 48, lang
             items.append(
                 {
                     "title": title,
+                    "desc": desc[:260],
                     "link": link,
                     "source": source,
                     "pub_dt": pub_dt,
@@ -250,6 +265,90 @@ def format_quote_line(q: dict) -> str:
         f"- {emoji} **[{q['label']}]({q['url']})**：`{q['price']:,.2f}`"
         f"（{sign}{q['diff']:,.2f} / {sign}{q['pct']:.2f}%）"
     )
+
+
+def summarize_with_gemini(
+    api_key: str,
+    us_news: List[dict],
+    tw_news: List[dict],
+    ai_hits: Dict[str, List[dict]],
+) -> Optional[Tuple[str, str]]:
+    """
+    呼叫 Google Gemini API，將新聞標題與連結統整成精簡的繁體中文重點摘要。
+    回傳 (stock_summary_md, ai_summary_md)；若呼叫失敗則回傳 None 改用原始列表。
+    """
+    model = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    endpoint = (
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    )
+
+    def pack_news(items: List[dict]) -> str:
+        if not items:
+            return "（無資料）"
+        lines = []
+        for idx, n in enumerate(items, 1):
+            src = n["source"] or "新聞"
+            lines.append(f"{idx}. 標題：{n['title']}｜來源：{src}｜連結：{n['link']}")
+        return "\n".join(lines)
+
+    ai_block_parts = []
+    for name, hits in ai_hits.items():
+        ai_block_parts.append(f"[{name}]\n{pack_news(hits)}")
+    ai_block = "\n\n".join(ai_block_parts)
+
+    prompt = f"""你是晨間新聞編輯，請根據以下剛抓到的新聞標題，用**繁體中文**輸出兩個段落的精簡重點統整。
+
+要求：
+1. 不要只照抄標題，要真正用 1～2 句把「發生什麼事、對市場/使用者的影響」講清楚。
+2. 英文標題請直接翻譯統整成自然的繁體中文。
+3. **每一則提到的新聞後面務必附上 Markdown 可點擊來源連結**，格式如 `[來源名稱](完整原始連結)`，**不可修改或編造網址**。
+4. AI 模型部分如果某模型標示「（無資料）」，必須明確寫「未搜尋到相關資料（近期無新消息）」。
+5. 請嚴格使用分隔標記 `===AI===` 將「美台股新聞統整」和「AI 模型新消息統整」隔開，不要加多餘開場白或結語。
+
+【美股重點新聞】
+{pack_news(us_news)}
+
+【台股重點新聞】
+{pack_news(tw_news)}
+
+【AI 模型過去 48 小時新聞】
+{ai_block}
+
+請照以下格式輸出：
+**美股大新聞統整：**
+- **主題關鍵字**：精簡統整說明 [來源](原始連結)
+
+**台股大新聞統整：**
+- **主題關鍵字**：精簡統整說明 [來源](原始連結)
+===AI===
+- **GPT（OpenAI）**：精簡統整說明 [來源](原始連結)（若無資料則寫未搜尋到相關資料）
+- **Claude（Anthropic）**：...
+- **Gemini（Google）**：...
+- **Qwen（阿里雲通義千問）**：...
+- **DeepSeek**：...
+"""
+
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"temperature": 0.2},
+    }
+    try:
+        resp = requests.post(
+            endpoint,
+            params={"key": api_key},
+            json=payload,
+            timeout=30,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        if "===AI===" in text:
+            stock_md, ai_md = text.split("===AI===", 1)
+            return stock_md.strip(), ai_md.strip()
+        return text, ""
+    except Exception as exc:
+        print(f"警告：Gemini 統整失敗，將改用原始連結列表（{exc}）", file=sys.stderr)
+        return None
 
 
 def build_briefing_sections() -> List[str]:
@@ -273,9 +372,22 @@ def build_briefing_sections() -> List[str]:
             weather_lines.append(f"- {err}")
     weather_lines.append(f"- **穿搭建議**：{build_clothing_advice(fetched_weathers)}")
 
-    # 2. 美股與台股動態（含參考來源連結）
-    stock_lines = ["### 2. 美股與台股動態（含參考來源連結）"]
+    # 2. 抓取美台股指數與新聞
     us_quotes = [q for label, sym in US_INDICES if (q := fetch_yahoo_quote(label, sym))]
+    tw_quotes = [q for label, sym in TW_INDICES if (q := fetch_yahoo_quote(label, sym))]
+    us_news = fetch_google_news("美股 收盤 財經 大新聞", max_items=4, hours_back=36, lang="zh-TW")
+    tw_news = fetch_google_news("台股 盤勢 台積電 收盤 新聞", max_items=4, hours_back=36, lang="zh-TW")
+
+    # 3. 抓取五大 AI 模型新聞
+    ai_hits: Dict[str, List[dict]] = {}
+    for display_name, query in AI_MODELS:
+        ai_hits[display_name] = fetch_google_news(query, max_items=3, hours_back=48, lang="en")
+
+    # 嘗試使用 Gemini API 統整成繁體中文重點摘要
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    summarized = summarize_with_gemini(api_key, us_news, tw_news, ai_hits) if api_key else None
+
+    stock_lines = ["### 2. 美股與台股動態（含參考來源連結）"]
     stock_lines.append("**昨日美股收盤（最近交易日）：**")
     if us_quotes:
         for q in us_quotes:
@@ -283,16 +395,6 @@ def build_briefing_sections() -> List[str]:
     else:
         stock_lines.append("- 未搜尋到美股收盤指數資料")
 
-    us_news = fetch_google_news("美股 收盤 財經 大新聞", max_items=3, hours_back=36, lang="zh-TW")
-    stock_lines.append("**美股重點新聞：**")
-    if us_news:
-        for n in us_news:
-            src = f"（{n['source']}）" if n["source"] else ""
-            stock_lines.append(f"- [{n['title']}]({n['link']}){src}")
-    else:
-        stock_lines.append("- 未搜尋到近期美股重大新聞")
-
-    tw_quotes = [q for label, sym in TW_INDICES if (q := fetch_yahoo_quote(label, sym))]
     stock_lines.append("**台股近期盤勢：**")
     if tw_quotes:
         for q in tw_quotes:
@@ -300,26 +402,43 @@ def build_briefing_sections() -> List[str]:
     else:
         stock_lines.append("- 未搜尋到台股指數資料（若遇假日可能休市）")
 
-    tw_news = fetch_google_news("台股 盤勢 台積電 新聞", max_items=3, hours_back=36, lang="zh-TW")
-    stock_lines.append("**台股重點新聞：**")
-    if tw_news:
-        for n in tw_news:
-            src = f"（{n['source']}）" if n["source"] else ""
-            stock_lines.append(f"- [{n['title']}]({n['link']}){src}")
-    else:
-        stock_lines.append("- 未搜尋到近期台股重大新聞")
-
-    # 3. AI 模型新消息彙整
     ai_lines = ["### 3. AI 模型新消息彙整（過去 48 小時）"]
-    for display_name, query in AI_MODELS:
-        hits = fetch_google_news(query, max_items=2, hours_back=48, lang="en")
-        if hits:
-            ai_lines.append(f"**{display_name}：**")
-            for h in hits:
-                src = f"（{h['source']}）" if h["source"] else ""
-                ai_lines.append(f"- [{h['title']}]({h['link']}){src}")
+
+    if summarized:
+        stock_md, ai_md = summarized
+        stock_lines.append("")
+        stock_lines.append(stock_md)
+        if ai_md:
+            ai_lines.append(ai_md)
         else:
-            ai_lines.append(f"- **{display_name}**：未搜尋到相關資料（近期無新消息）")
+            ai_lines.append("未搜尋到相關統整結果")
+    else:
+        stock_lines.append("**美股重點新聞：**")
+        if us_news:
+            for n in us_news:
+                src = f"（{n['source']}）" if n["source"] else ""
+                stock_lines.append(f"- [{n['title']}]({n['link']}){src}")
+        else:
+            stock_lines.append("- 未搜尋到近期美股重大新聞")
+
+        stock_lines.append("**台股重點新聞：**")
+        if tw_news:
+            for n in tw_news:
+                src = f"（{n['source']}）" if n["source"] else ""
+                stock_lines.append(f"- [{n['title']}]({n['link']}){src}")
+        else:
+            stock_lines.append("- 未搜尋到近期台股重大新聞")
+
+        for display_name, hits in ai_hits.items():
+            if hits:
+                ai_lines.append(f"**{display_name}：**")
+                for h in hits:
+                    src = f"（{h['source']}）" if h["source"] else ""
+                    ai_lines.append(f"- [{h['title']}]({h['link']}){src}")
+            else:
+                ai_lines.append(f"- **{display_name}**：未搜尋到相關資料（近期無新消息）")
+        if not api_key:
+            ai_lines.append("\n> 💡 提示：目前未設定 `GEMINI_API_KEY`，因此只顯示新聞標題與連結；在 GitHub Secrets 加入免費的 `GEMINI_API_KEY` 即可自動產生繁中重點統整。")
 
     return [
         "\n".join(weather_lines),
