@@ -1,0 +1,28 @@
+name: Daily Morning Briefing to Discord
+
+on:
+  schedule:
+    # UTC 01:00 = 台北時間 (UTC+8) 每天早上 09:00
+    - cron: '0 1 * * *'
+  # 允許在 GitHub Actions 頁面手動按 Run workflow 立即測試
+  workflow_dispatch:
+
+jobs:
+  send-briefing:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Run daily briefing bot
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python daily_discord_bot.py
