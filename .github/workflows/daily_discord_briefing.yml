@@ -3,7 +3,7 @@ name: Daily Morning Briefing to Discord
 on:
   schedule:
     # UTC 01:00 = 台北時間 (UTC+8) 每天早上 09:00
-    - cron: '0 1 * * *'
+    - cron: '43 0 * * *'
   # 允許在 GitHub Actions 頁面手動按 Run workflow 立即測試
   workflow_dispatch:
 
